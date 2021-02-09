@@ -464,6 +464,10 @@ static void sugov_get_util(unsigned long *util, unsigned long *max, int cpu,
 		 */
 		*util = min(sugov_apply_dvfs_headroom(sugov_apply_response_time(*util + rt, cpu), cpu), max_cap);
 	}
+
+#ifdef CONFIG_UCLAMP_TASK
+   	*util = uclamp_util_with(rq, *util, NULL);
+#endif	
 }
 
 static void sugov_set_iowait_boost(struct sugov_cpu *sg_cpu, u64 time)
