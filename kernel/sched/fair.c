@@ -132,7 +132,7 @@ static unsigned int normalized_sysctl_sched_base_slice	= 2800000ULL;
  */
 unsigned int __read_mostly sysctl_sched_energy_aware = 1;
 
-unsigned int __read_mostly sysctl_sched_migration_cost	= 1000000UL;
+unsigned int __read_mostly sysctl_sched_migration_cost	= 500000UL;
 DEFINE_PER_CPU_READ_MOSTLY(int, sched_load_boost);
 
 #ifdef CONFIG_SCHED_WALT
