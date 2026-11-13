@@ -1,16 +1,26 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/*
- * Only give sleepers 50% of their service deficit. This allows
- * them to run sooner, but does not allow tons of sleepers to
- * rip the spread apart.
- */
-#define SCHED_FEAT_GENTLE_FAIR_SLEEPERS 1
 
 /*
- * Place new tasks ahead so that they do not starve already running
- * tasks
+ * Eligibility reduces scheduling latency of high nice tasks at the cost of
+ * runtime of low nice tasks. Disable it for the chrome model where UI tasks
+ * should not be interrupted by background tasks.
  */
-#define SCHED_FEAT_START_DEBIT 1
+#define SCHED_FEAT_ENFORCE_ELIGIBILITY 0
+
+/*
+ * Using the avg_vruntime, do the right thing and preserve lag across
+ * sleep+wake cycles. EEVDF placement strategy #1, #2 if disabled.
+ */
+#define SCHED_FEAT_PLACE_LAG 0
+/*
+ * Give new tasks half a slice to ease into the competition.
+ */
+#define SCHED_FEAT_PLACE_DEADLINE_INITIAL 0
+/*
+ * Inhibit (wakeup) preemption until the current task has either matched the
+ * 0-lag point or until it has exhausted its slice.
+ */
+#define SCHED_FEAT_RUN_TO_PARITY 0
 
 /*
  * Prefer to schedule the task we woke last (assuming it failed
@@ -20,14 +30,13 @@
 #define SCHED_FEAT_NEXT_BUDDY 1
 
 /*
- * Prefer to schedule the task that ran last (when we did
- * wake-preempt) as that likely will touch the same data, increases
- * cache locality.
+ * skip buddy i.e task called yield() is always skipped and the
+ * next entity is selected to run irrespective of the vruntime
  */
-#define SCHED_FEAT_LAST_BUDDY 1
+#define SCHED_FEAT_STRICT_SKIP_BUDDY 1
 
 /*
- * Consider buddies to be cache hot, decreases the likelyness of a
+ * Consider buddies to be cache hot, decreases the likeliness of a
  * cache buddy being migrated away, increases cache locality.
  */
 #define SCHED_FEAT_CACHE_HOT_BUDDY 1
