@@ -135,7 +135,6 @@ log.txt
 tc/
 
 # Misc
-clang/
-compile.log
-anykernel/
-
+AK3/
+Kernelsu/
+Kernelsu-Next/
