@@ -40,7 +40,7 @@
 #define CPUIDLE_NAP_PROGNAME "Nap CPUIdle Governor"
 #define CPUIDLE_NAP_AUTHOR   "Masahito Suzuki"
 
-#define CPUIDLE_NAP_VERSION  "0.5.0"
+#define CPUIDLE_NAP_VERSION  "0.5.1"
 
 /* Governor defaults */
 #define NAP_DEFAULT_LR_MILLTHS    1     /* 0.001 = 1 millths */
@@ -193,7 +193,13 @@ static int nap_select(struct cpuidle_driver *drv,
 		idx = nap_fallback_heuristic(drv, dev);
 	}
 
-	*stop_tick = (nap_state_target_residency_ns(&drv->states[idx]) >
+	/*
+	 * Stopping the tick saves nothing when the next timer is closer
+	 * than one tick period, and the slow restart delays the wakeup
+	 * (about 100 us on average in a 1 ms periodic-timer test).
+	 */
+	*stop_tick = sleep_length_ns >= TICK_NSEC &&
+		      (nap_state_target_residency_ns(&drv->states[idx]) >
 		      RESIDENCY_THRESHOLD_NS);
 
 	d->last_selected_idx = idx;
@@ -316,7 +322,7 @@ static ssize_t stats_show(struct kobject *kobj,
 			     div_u64(total_res, NSEC_PER_MSEC));
 	len += sysfs_emit_at(buf, len, "overshoot_count: %llu\n", total_under);
 	len += sysfs_emit_at(buf, len, "overshoot_rate_permil: %llu\n",
-			     total_sel ? div_u64(total_under * 1000, total_sel) : 0);
+			     total_sel ? div64_u64(total_under * 1000, total_sel) : 0);
 	len += sysfs_emit_at(buf, len, "learn_count: %llu\n", total_learn);
 	return len;
 }
