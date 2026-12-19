@@ -1185,19 +1185,11 @@ static void rfx_stop(struct cpufreq_policy *policy)
 static void rfx_limits(struct cpufreq_policy *policy)
 {
 	struct rfx_policy *rfx_pol = policy->governor_data;
-	unsigned long flags;
-	unsigned int ret;
 
 	if (!policy->fast_switch_enabled) {
 		mutex_lock(&rfx_pol->work_lock);
 		cpufreq_policy_apply_limits(policy);
 		mutex_unlock(&rfx_pol->work_lock);
-	} else {
-		raw_spin_lock_irqsave(&rfx_pol->update_lock, flags);
-		ret = cpufreq_policy_apply_limits_fast(policy);
-		if (ret && policy->cur != ret)
-			policy->cur = ret;
-		raw_spin_unlock_irqrestore(&rfx_pol->update_lock, flags);
 	}
 
 	/* cpuinfo.max_freq, which the cube-law floor scales, may move */
