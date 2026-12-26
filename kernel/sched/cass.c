@@ -87,22 +87,11 @@ bool cass_prime_cpu(const struct cass_cpu_cand *c)
 	       arch_scale_cpu_capacity(NULL, nr_cpu_ids - 2) != SCHED_CAPACITY_SCALE;
 }
 
-/*
- * Returns true if @c is a CPU with the maximum possible original capacity
- * in an asymmetric capacity system (i.e., if @c belongs to the big CPU cluster).
- */
-static __always_inline
-bool cass_big_cpu(const struct cass_cpu_cand *c)
-{
-	return c->cap_max == SCHED_CAPACITY_SCALE &&
-	       arch_scale_cpu_capacity(NULL, 0) != SCHED_CAPACITY_SCALE;
-}
-
 /* Returns true if @a is a better CPU than @b */
 static __always_inline
 bool cass_cpu_better(const struct cass_cpu_cand *a,
 		     const struct cass_cpu_cand *b, unsigned long p_util,
-		     int this_cpu, int prev_cpu, bool sync, bool prefer_big)
+		     int this_cpu, int prev_cpu, bool sync)
 {
 #define cass_cmp(a, b) ({ res = (a) - (b); })
 #define cass_eq(a, b) ({ res = (a) == (b); })
@@ -127,19 +116,11 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 	if (cass_cmp(cass_prime_cpu(b), cass_prime_cpu(a)))
 		goto done;
 
-	/*
-	 * For tasks that fit on little CPUs, prefer the little CPU cluster
-	 * over big CPUs unless the task is boosted (top-app) or is a
-	 * prefer-idle task with non-trivial load.
-	 */
-	if (!prefer_big && cass_cmp(cass_big_cpu(b), cass_big_cpu(a)))
-		goto done;
-
 	/* Prefer the CPU with lower relative utilization */
 	if (cass_cmp(b->util, a->util))
 		goto done;
 
-	/* Prefer the CPU that is idle (only relevant for stune-boosted tasks) */
+	/* Prefer the CPU that is idle (only relevant for uclamped tasks) */
 	if (cass_cmp(!!a->exit_lat, !!b->exit_lat))
 		goto done;
 
@@ -159,6 +140,11 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 	if (cass_eq(a->cpu, prev_cpu) || !cass_cmp(b->cpu, prev_cpu))
 		goto done;
 
+	/* Prefer the CPU that shares a cache with the previous CPU */
+	if (cass_cmp(cpus_share_cache(a->cpu, prev_cpu),
+		     cpus_share_cache(b->cpu, prev_cpu)))
+		goto done;
+
 	/* @a isn't a better CPU than @b. @res must be <=0 to indicate such. */
 done:
 	/* @a is a better CPU than @b if @res is positive */
@@ -168,24 +154,18 @@ done:
 static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt)
 {
 	/* Initialize @best such that @best always has a valid CPU at the end */
-	struct cass_cpu_cand cands[2], *best = NULL;
+	struct cass_cpu_cand cands[2], *best = cands;
 	int this_cpu = raw_smp_processor_id();
-	bool prefer_big;
-	unsigned long p_util;
+	unsigned long p_util, uc_min;
 	bool has_idle = false;
 	int cidx = 0, cpu;
 
 	/*
-	 * Use the task's estimated utilization for placement. SchedTune boost
-	 * margin is intentionally excluded here to prevent medium-load helper
-	 * threads from falsely overflowing little core capacity and crowding
-	 * the big CPU cluster. SchedTune boost margin remains active in
-	 * boosted_cpu_util() for DVFS frequency scaling.
+	 * Get the utilization and uclamp minimum threshold for this task. Note
+	 * that RT tasks don't have per-entity load tracking.
 	 */
 	p_util = rt ? 0 : task_util_est(p);
-	prefer_big = !rt && (schedtune_task_boost(p) > 0 ||
-		(schedtune_prefer_idle(p) > 0 &&
-		 p_util > (arch_scale_cpu_capacity(NULL, 0) >> 3)));
+	uc_min = uclamp_eff_value(p, UCLAMP_MIN);
 
 	/*
 	 * Find the best CPU to wake @p on. Although idle_get_state() requires
@@ -207,6 +187,10 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		/* Get the original, maximum _possible_ capacity of this CPU */
 		curr->cap_max = arch_scale_cpu_capacity(NULL, cpu);
 
+		/* Prefer the CPU that more closely meets the uclamp minimum */
+		if (curr->cap_max < uc_min && curr->cap_max < best->cap_max)
+			continue;
+
 		/*
 		 * Check if this CPU is idle or only has SCHED_IDLE tasks. For
 		 * sync wakes, treat the current CPU as idle if @current is the
@@ -217,10 +201,14 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		    idle_cpu(cpu) || sched_idle_cpu(cpu)) {
 			/*
 			 * A non-idle candidate may be better for energy
-			 * efficiency when the only idle candidate found so far
-			 * is the prime CPU. Otherwise, prefer idle candidates.
+			 * efficiency when @p is uclamp boosted above @curr's
+			 * minimum capacity, or when the only idle candidate
+			 * found so far is the prime CPU. Otherwise, prefer idle
+			 * candidates.
 			 */
-			if (!has_idle && !cass_prime_cpu(curr)) {
+			if (!has_idle &&
+			    uc_min <= arch_scale_min_freq_capacity(cpu) &&
+			    !cass_prime_cpu(curr)) {
 				/* Discard any previous non-idle candidate */
 				best = curr;
 				has_idle = true;
@@ -256,41 +244,43 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		/*
 		 * Calculate the effective utilization for this CPU candidate;
 		 * i.e., the utilization calculated by the CPU governor. This is
-		 * needed to evaluate whether or not a CPU is overloaded.
+		 * needed to evaluate whether or not a throttled CPU is
+		 * overloaded, since the relative utilization calculation
+		 * disregards thermal pressure.
 		 */
-		curr->eff_util = curr->util + curr->hard_util;
+		curr->eff_util = max(curr->util + curr->hard_util, uc_min);
+
+		/* Clamp the utilization to the minimum performance threshold */
+		if (curr->util < uc_min)
+			curr->util = uc_min;
 
 		/*
-		 * Calculate the relative utilization for this CPU candidate.
-		 * cap is used as the capacity baseline (cap_max minus hard_util)
-		 * so that load is fairly distributed across CPUs of differing
-		 * capacities.
+		 * Calculate the relative utilization for this CPU candidate
+		 * without thermal pressure included. Thermal pressure needs to
+		 * be disregarded in order to fairly distribute load such that
+		 * higher P-states aren't pushed on CPUs that are throttled to a
+		 * lesser degree. For example, if CPU A were throttled to 50% of
+		 * its maximum possible capacity, and CASS targeted 20% relative
+		 * load on all CPUs, CPU A would receive (20% * 50%) = 10% load
+		 * relative to its maximum possible P-state. This burden would
+		 * then be redistributed to other CPUs, causing a load imbalance
+		 * that would reduce CASS's energy efficiency due to
+		 * disproportionate P-states.
 		 */
 		curr->util =
 			curr->util * SCHED_CAPACITY_SCALE / curr->cap;
 
 		/*
 		 * Check if this CPU is better than the best CPU found so far.
-		 * If @best is NULL or @best == @curr then there's no need to
-		 * compare them, but cidx still needs to be changed to the other
-		 * candidate slot.
+		 * If @best == @curr then there's no need to compare them, but
+		 * cidx still needs to be changed to the other candidate slot.
 		 */
-		if (!best || best == curr ||
+		if (best == curr ||
 		    cass_cpu_better(curr, best, p_util, this_cpu, prev_cpu,
-				    sync, prefer_big)) {
+				    sync)) {
 			best = curr;
 			cidx ^= 1;
 		}
-	}
-
-	/*
-	 * Guard against an empty candidate evaluation loop by providing a safe
-	 * fallback instead of returning uninitialized stack garbage.
-	 */
-	if (unlikely(!best)) {
-		return cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
-		       cpumask_test_cpu(prev_cpu, cpu_active_mask) ?
-		       prev_cpu : cpumask_first_and(p->cpus_ptr, cpu_active_mask);
 	}
 
 	return best->cpu;
